@@ -135,7 +135,7 @@ private final class ToolRun: @unchecked Sendable {
                 return
             }
             do {
-                try process.run()
+                try Self.withSignalsUnblocked { try process.run() }
                 started = true
                 lastAdvance = Date()
             } catch {
@@ -153,6 +153,16 @@ private final class ToolRun: @unchecked Sendable {
             guard status == 0 else { throw ToolError.failed(tool: name, message: Self.reason(in: errorTail, status: status)) }
             return output
         }
+    }
+
+    /// A child inherits the signal mask of the thread that starts it. Background threads can have
+    /// signals blocked, and then the child would never see our interrupt.
+    private static func withSignalsUnblocked(_ body: () throws -> Void) rethrows {
+        var none = sigset_t(), previous = sigset_t()
+        sigemptyset(&none)
+        pthread_sigmask(SIG_SETMASK, &none, &previous)
+        defer { pthread_sigmask(SIG_SETMASK, &previous, nil) }
+        try body()
     }
 
     func stopIfStalled(limit: Double) {

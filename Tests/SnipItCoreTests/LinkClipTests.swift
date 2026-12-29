@@ -148,4 +148,22 @@ final class LinkClipTests: MediaTestCase {
             XCTAssertTrue(error.localizedDescription.contains("404"), error.localizedDescription)
         }
     }
+
+    func testCancelStopsYtdlpAndItsFFmpeg() async throws {
+        _ = try await makeRecording("talk.mp4", seconds: 1200, fps: "30")
+        let engine = ClipEngine(tools: tools, workRoot: work)
+        let request = try request("talk.mp4", 0, 800)
+        let downloading = expectation(description: "download under way")
+        downloading.assertForOverFulfill = false
+        let task = Task { try await engine.run(request) { if $0.fraction > 0.001 { downloading.fulfill() } } }
+        await fulfillment(of: [downloading], timeout: 60)
+        let asked = Date()
+        task.cancel()
+        do { _ = try await task.value; XCTFail("should have thrown") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 4.5, "stopped by the interrupt, not by the forced kill")
+        try await Task.sleep(nanoseconds: 500_000_000)
+        let processes = try await ToolRunner(environment: tools.environment).run(URL(fileURLWithPath: "/bin/ps"), ["-axww", "-o", "args"])
+        let left = String(decoding: processes, as: UTF8.self).split(separator: "\n").filter { $0.contains("ffmpeg") && $0.contains(site) }
+        XCTAssertEqual(left, [], "no ffmpeg left running")
+    }
 }

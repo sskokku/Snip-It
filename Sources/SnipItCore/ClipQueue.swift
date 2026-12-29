@@ -89,11 +89,10 @@ public final class ClipQueue {
     private func run(_ request: ClipRequest) async {
         let id = request.id
         set(id, .running(ClipProgress(stage: "Starting", fraction: 0)))
-        let task = Task { [worker] in
-            try await worker(request) { progress in
-                Task { @MainActor [weak self] in self?.report(progress, for: id) }
-            }
+        let report: ClipEngine.Progress = { [weak self] progress in
+            Task { @MainActor [weak self] in self?.report(progress, for: id) }
         }
+        let task = Task { [worker] in try await worker(request, report) }
         current = (id, task)
         let result = await task.result
         current = nil

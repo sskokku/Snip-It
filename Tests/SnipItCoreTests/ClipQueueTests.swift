@@ -14,7 +14,7 @@ final class ClipQueueTests: XCTestCase {
         ClipQueue(worker: worker, blockSleep: { log.blocks += 1; return { log.releases += 1 } })
     }
 
-    func waitUntil(_ condition: () -> Bool) async throws {
+    func waitUntil(_ condition: @escaping () -> Bool) async throws {
         for _ in 0..<500 where !condition() { try await Task.sleep(nanoseconds: 10_000_000) }
         XCTAssertTrue(condition(), "timed out")
     }

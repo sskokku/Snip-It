@@ -7,11 +7,16 @@ public struct ClipEngine: Sendable {
     let workRoot: URL
     let check: LengthCheck
     let runner: ToolRunner
+    let planner: PartPlanner
+    let retry: RetryPolicy
 
-    public init(tools: Toolchain, workRoot: URL = ClipEngine.defaultWorkRoot, check: LengthCheck = LengthCheck()) {
+    public init(tools: Toolchain, workRoot: URL = ClipEngine.defaultWorkRoot, check: LengthCheck = LengthCheck(),
+                planner: PartPlanner = PartPlanner(), retry: RetryPolicy = RetryPolicy()) {
         self.tools = tools
         self.workRoot = workRoot
         self.check = check
+        self.planner = planner
+        self.retry = retry
         self.runner = ToolRunner(environment: tools.environment)
     }
 
@@ -25,7 +30,7 @@ public struct ClipEngine: Sendable {
         let draft: Draft
         switch request.source {
         case .file(let file): draft = try await cutLocal(file, request.range, in: work, progress)
-        case .link: throw ClipError.unreadableLink
+        case .link(let link): draft = try await fetchLink(link, request.range, in: work, progress)
         }
         progress(ClipProgress(stage: "Checking length", fraction: 0.99))
         return try await deliver(draft, for: request)

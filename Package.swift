@@ -3,7 +3,7 @@ import PackageDescription
 
 var targets: [Target] = [
     .target(name: "SnipItCore"),
-    .testTarget(name: "SnipItCoreTests", dependencies: ["SnipItCore"]),
+    .testTarget(name: "SnipItCoreTests", dependencies: ["SnipItCore"], resources: [.copy("Fixtures")]),
 ]
 var products: [Product] = [.library(name: "SnipItCore", targets: ["SnipItCore"])]
 

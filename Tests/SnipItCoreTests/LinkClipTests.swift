@@ -140,6 +140,117 @@ final class LinkClipTests: MediaTestCase {
         XCTAssertEqual(result.measuredLength, 10, accuracy: 0.15)
     }
 
+    // MARK: Lost connection
+
+    /// Offline while the file "offline" exists. Every line in "drops" is a lost connection, and in "naps" a minute asleep.
+    func fakeConnection() -> Connection {
+        let folder = folder!
+        @Sendable func lines(_ name: String) -> Int {
+            ((try? String(contentsOf: folder.appendingPathComponent(name), encoding: .utf8)) ?? "").filter { $0 == "x" }.count
+        }
+        return Connection(isOnline: { !FileManager.default.fileExists(atPath: folder.appendingPathComponent("offline").path) },
+                          drops: { lines("drops") }, secondsAsleep: { Double(lines("naps")) * 60 },
+                          grace: 0, pollEvery: 0.05, settle: 0.1)
+    }
+
+    final class Stages: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [String] = []
+        var all: [String] { lock.withLock { seen } }
+        func note(_ stage: String) { lock.withLock { if seen.last != stage { seen.append(stage) } } }
+    }
+
+    func fragileEngine(_ tools: Toolchain, attempts: Int = 1, freeRepeats: Int = 3) -> ClipEngine {
+        ClipEngine(tools: tools, workRoot: work, planner: planner,
+                   retry: RetryPolicy(attempts: attempts, firstDelay: 0.05, stallTimeout: 60, freeRepeats: freeRepeats),
+                   connection: fakeConnection())
+    }
+
+    func testLostConnectionIsWaitedOutWithoutUsingATry() async throws {
+        _ = try await makeRecording("talk.mp4", seconds: 44)
+        let offline = folder.appendingPathComponent("offline")
+        let flaky = try wrapped("[ $n = 2 ] && { touch '\(offline.path)'; echo 'ERROR: Failed to resolve' >&2; exit 1; }\nexec \"$real\" \"$@\"")
+        let stages = Stages()
+        let result = try await fragileEngine(flaky).run(try request("talk.mp4", 0, 40)) { progress in
+            stages.note(progress.stage)
+            guard progress.stage == "Waiting for connection" else { return }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { try? FileManager.default.removeItem(at: offline) }
+        }
+        XCTAssertEqual(calls, 4, "three parts and one free repeat, with only one try allowed")
+        XCTAssertTrue(stages.all.contains("Waiting for connection"), "\(stages.all)")
+        XCTAssertFalse(stages.all.contains { $0.contains("(try") }, "\(stages.all)")
+        try await assertSmoothRamp(result.url, start: 0, length: 40, total: 44, fps: 10)
+    }
+
+    func testSleepAndShortDropsDoNotUseATry() async throws {
+        _ = try await makeRecording("talk.mp4", seconds: 20)
+        let flaky = try wrapped("""
+        [ $n = 1 ] && { echo x >> '\(folder.path)/naps'; exit 1; }
+        [ $n = 2 ] && { echo x >> '\(folder.path)/drops'; exit 1; }
+        exec "$real" "$@"
+        """)
+        let result = try await fragileEngine(flaky).run(try request("talk.mp4", 2, 12)) { _ in }
+        XCTAssertEqual(calls, 3)
+        XCTAssertEqual(result.measuredLength, 10, accuracy: 0.15)
+    }
+
+    func testReadingTheLinkSurvivesALostConnection() async throws {
+        _ = try await makeRecording("talk.mp4", seconds: 20)
+        let script = folder.appendingPathComponent("yt-dlp")
+        try """
+        #!/bin/sh
+        [ -e '\(folder.path)/failed' ] && exec '\(tools.ytdlp!.path)' "$@"
+        touch '\(folder.path)/failed'; echo x >> '\(folder.path)/drops'; exit 1
+        """.write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        let fragile = Toolchain(ffmpeg: tools.ffmpeg, ffprobe: tools.ffprobe, ytdlp: script)
+        let result = try await fragileEngine(fragile).run(try request("talk.mp4", 2, 12)) { _ in }
+        XCTAssertEqual(result.measuredLength, 10, accuracy: 0.15)
+    }
+
+    func testRealErrorsStillCountWhileOnline() async throws {
+        _ = try await makeRecording("talk.mp4", seconds: 20)
+        let broken = try wrapped("echo 'ERROR: HTTP Error 503' >&2; exit 1")
+        let stages = Stages()
+        do {
+            _ = try await fragileEngine(broken, attempts: 3).run(try request("talk.mp4", 2, 12)) { stages.note($0.stage) }
+            XCTFail("should have thrown")
+        } catch {
+            XCTAssertEqual(error as? ClipError, .partFailed(part: 1, of: 1, attempts: 3, reason: "yt-dlp failed: HTTP Error 503"))
+        }
+        XCTAssertEqual(calls, 3)
+        XCTAssertFalse(stages.all.contains("Waiting for connection"), "\(stages.all)")
+    }
+
+    func testFreeRepeatsAreLimited() async throws {
+        _ = try await makeRecording("talk.mp4", seconds: 20)
+        let hopeless = try wrapped("echo x >> '\(folder.path)/drops'; echo 'ERROR: Failed to resolve' >&2; exit 1")
+        do {
+            _ = try await fragileEngine(hopeless, attempts: 2, freeRepeats: 3).run(try request("talk.mp4", 2, 12)) { _ in }
+            XCTFail("should have thrown")
+        } catch {
+            XCTAssertEqual(error as? ClipError, .partFailed(part: 1, of: 1, attempts: 2, reason: "yt-dlp failed: Failed to resolve"))
+        }
+        XCTAssertEqual(calls, 5, "three free repeats for the whole part, then two tries")
+    }
+
+    func testCancelWhileWaitingForTheConnection() async throws {
+        _ = try await makeRecording("talk.mp4", seconds: 20)
+        let offline = try wrapped("touch '\(folder.path)/offline'; exit 1")
+        let engine = fragileEngine(offline)
+        let request = try request("talk.mp4", 2, 12)
+        let waiting = expectation(description: "waiting")
+        waiting.assertForOverFulfill = false
+        let task = Task { try await engine.run(request) { if $0.stage == "Waiting for connection" { waiting.fulfill() } } }
+        await fulfillment(of: [waiting], timeout: 30)
+        let asked = Date()
+        task.cancel()
+        do { _ = try await task.value; XCTFail("should have thrown") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertLessThan(Date().timeIntervalSince(asked), 1)
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(files(in: output), [])
+    }
+
     func testMissingPageFails() async throws {
         do {
             _ = try await engine(tools).run(try request("nothing.mp4", 0, 5)) { _ in }

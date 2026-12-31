@@ -72,6 +72,10 @@ final class AppModel {
         return ranges.isEmpty || ranges.count != filled.count ? nil : ranges
     }
 
+    /// Takes an id, not a row: a row read from the form reads `rows` again, and Swift stops the app
+    /// if that happens while `rows` is being changed.
+    func removeRow(_ id: Row.ID) { rows = rows.filter { $0.id != id } }
+
     var canAdd: Bool { parsedSource != nil && filledRanges != nil }
 
     func addToQueue() {

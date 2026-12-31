@@ -8,6 +8,10 @@ struct ContentView: View {
     @State private var choosingFolder = false
     @State private var isDropTarget = false
 
+    /// Formats that ffmpeg reads but macOS may not know as audio or video are added by filename extension.
+    private static let recordingTypes: [UTType] = [.audiovisualContent]
+        + ["mkv", "webm", "ts", "avi", "flv", "opus", "ogg"].compactMap { UTType(filenameExtension: $0) }
+
     var body: some View {
         VStack(spacing: 0) {
             if !model.missingTools.isEmpty { missingTools }
@@ -47,7 +51,7 @@ struct ContentView: View {
                         .labelsHidden()
                         .textFieldStyle(.roundedBorder)
                     Button("Choose File…") { choosingFile = true }
-                        .fileImporter(isPresented: $choosingFile, allowedContentTypes: [.audiovisualContent, .item]) { result in
+                        .fileImporter(isPresented: $choosingFile, allowedContentTypes: Self.recordingTypes) { result in
                             if case .success(let url) = result { model.source = url.path }
                         }
                 }
@@ -62,7 +66,7 @@ struct ContentView: View {
                         Text("to").foregroundStyle(.secondary)
                         TextField("End", text: $row.end, prompt: Text("End, like 1:02:00"))
                         Button {
-                            model.rows.removeAll { $0.id == row.id }
+                            model.removeRow(row.id)
                         } label: { Image(systemName: "minus.circle") }
                             .buttonStyle(.borderless)
                             .disabled(model.rows.count == 1)

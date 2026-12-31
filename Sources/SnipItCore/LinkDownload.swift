@@ -5,11 +5,14 @@ public struct RetryPolicy: Sendable {
     /// Doubles after every failure.
     public let firstDelay: Double
     public let stallTimeout: Double
+    /// How often one part may start again without using a try, after a lost connection or sleep.
+    public let freeRepeats: Int
 
-    public init(attempts: Int = 4, firstDelay: Double = 3, stallTimeout: Double = 180) {
+    public init(attempts: Int = 4, firstDelay: Double = 3, stallTimeout: Double = 180, freeRepeats: Int = 20) {
         self.attempts = attempts
         self.firstDelay = firstDelay
         self.stallTimeout = stallTimeout
+        self.freeRepeats = freeRepeats
     }
 }
 
@@ -35,8 +38,13 @@ extension ClipEngine {
 
     func fetchLink(_ link: URL, _ range: ClipRange, in work: URL, _ progress: @escaping Progress) async throws -> Draft {
         guard let ytdlp = tools.ytdlp else { throw ToolError.notInstalled(["yt-dlp"]) }
-        progress(ClipProgress(stage: "Reading link", fraction: 0))
-        let info = try await describe(link, ytdlp)
+        var linkRepeats = retry.freeRepeats
+        let info = try await repeatingWhenInterrupted(&linkRepeats) {
+            progress(ClipProgress(stage: "Waiting for connection", fraction: 0))
+        } work: {
+            progress(ClipProgress(stage: "Reading link", fraction: 0))
+            return try await describe(link, ytdlp)
+        }
         if let length = info.duration, range.end > length + check.tolerance { throw ClipError.pastTheEnd(length: length) }
 
         // Parts are filed by format, so a retry never joins two different formats.
@@ -54,7 +62,11 @@ extension ClipEngine {
                 let share = (Double(part.index) + min(done / part.duration, 1)) / Double(plan.count)
                 progress(ClipProgress(stage: stage + note, fraction: share * 0.85))
             }
-            measured.append(try await fetch(part, of: plan.count, from: link, ytdlp, format: format, info: info, to: file, report))
+            let waiting = {
+                progress(ClipProgress(stage: "Waiting for connection", fraction: Double(part.index) / Double(plan.count) * 0.85))
+            }
+            measured.append(try await fetch(part, of: plan.count, from: link, ytdlp, format: format, info: info, to: file,
+                                            waiting: waiting, report))
             files.append(file)
         }
 
@@ -72,6 +84,24 @@ extension ClipEngine {
         return Draft(file: draft, title: info.title ?? "Clip", hasVideo: hasVideo, hasAudio: hasAudio)
     }
 
+    /// Runs `work`, and runs it again if it failed because the connection went away or the Mac slept.
+    /// Each repeat uses up one of `repeats`. After that, and for any other failure, the error is passed on.
+    private func repeatingWhenInterrupted<T>(_ repeats: inout Int, waiting: () -> Void, work: () async throws -> T) async throws -> T {
+        while true {
+            let start = connection.mark()
+            do {
+                return try await work()
+            } catch {
+                try Task.checkCancellation()
+                if !connection.interrupted(since: start) { try await Task.sleep(nanoseconds: UInt64(connection.grace * 1e9)) }
+                guard repeats > 0, connection.interrupted(since: start) else { throw error }
+                repeats -= 1
+                waiting()
+                try await connection.waitUntilSteady()
+            }
+        }
+    }
+
     private func describe(_ link: URL, _ ytdlp: URL) async throws -> LinkInfo {
         let json = try await runner.run(ytdlp, ["--ignore-config", "--no-playlist", "--flat-playlist", "--no-warnings",
                                                 "-f", Self.formatChoice, "-J", "--", link.absoluteString])
@@ -83,7 +113,7 @@ extension ClipEngine {
 
     /// Downloads one part, with retries, until ffprobe agrees it is the right length.
     private func fetch(_ part: PlannedPart, of total: Int, from link: URL, _ ytdlp: URL, format: String, info: LinkInfo,
-                       to file: URL, _ report: @escaping @Sendable (Double, String) -> Void) async throws -> MediaInfo {
+                       to file: URL, waiting: () -> Void, _ report: @escaping @Sendable (Double, String) -> Void) async throws -> MediaInfo {
         func measure(_ url: URL) async throws -> MediaInfo {
             let media = try await probe(url)
             try check.verify(media, expected: part.duration, needsVideo: info.surelyHasVideo, needsAudio: info.surelyHasAudio)
@@ -96,22 +126,25 @@ extension ClipEngine {
         }
 
         var lastError: Error = ClipError.unreadableLink
+        var repeats = retry.freeRepeats
         for attempt in 1...retry.attempts {
             let note = attempt == 1 ? "" : " (try \(attempt) of \(retry.attempts))"
-            report(0, note)
             let scratch = file.deletingPathExtension().appendingPathExtension("try")
             do {
-                try? FileManager.default.removeItem(at: scratch)
-                try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
-                defer { try? FileManager.default.removeItem(at: scratch) }
-                try await runner.run(ytdlp, arguments(for: part, link: link, format: format), in: scratch,
-                                     stallTimeout: retry.stallTimeout) { report($0, note) }
-                let made = try FileManager.default.contentsOfDirectory(at: scratch, includingPropertiesForKeys: nil)
-                guard made.count == 1 else { throw ToolError.failed(tool: "yt-dlp", message: "it left \(made.count) files, not one") }
-                let media = try await measure(made[0])
-                try? FileManager.default.removeItem(at: file)
-                try FileManager.default.moveItem(at: made[0], to: file)
-                return media
+                return try await repeatingWhenInterrupted(&repeats, waiting: waiting) {
+                    report(0, note)
+                    try? FileManager.default.removeItem(at: scratch)
+                    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+                    defer { try? FileManager.default.removeItem(at: scratch) }
+                    try await runner.run(ytdlp, arguments(for: part, link: link, format: format), in: scratch,
+                                         stallTimeout: retry.stallTimeout) { report($0, note) }
+                    let made = try FileManager.default.contentsOfDirectory(at: scratch, includingPropertiesForKeys: nil)
+                    guard made.count == 1 else { throw ToolError.failed(tool: "yt-dlp", message: "it left \(made.count) files, not one") }
+                    let media = try await measure(made[0])
+                    try? FileManager.default.removeItem(at: file)
+                    try FileManager.default.moveItem(at: made[0], to: file)
+                    return media
+                }
             } catch {
                 try Task.checkCancellation()
                 lastError = error

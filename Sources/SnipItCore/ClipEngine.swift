@@ -9,14 +9,17 @@ public struct ClipEngine: Sendable {
     let runner: ToolRunner
     let planner: PartPlanner
     let retry: RetryPolicy
+    let connection: Connection
 
     public init(tools: Toolchain, workRoot: URL = ClipEngine.defaultWorkRoot, check: LengthCheck = LengthCheck(),
-                planner: PartPlanner = PartPlanner(), retry: RetryPolicy = RetryPolicy()) {
+                planner: PartPlanner = PartPlanner(), retry: RetryPolicy = RetryPolicy(),
+                connection: Connection = .system) {
         self.tools = tools
         self.workRoot = workRoot
         self.check = check
         self.planner = planner
         self.retry = retry
+        self.connection = connection
         self.runner = ToolRunner(environment: tools.environment)
     }
 

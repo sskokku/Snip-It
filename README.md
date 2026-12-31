@@ -23,3 +23,7 @@ Needs macOS 14 or later. yt-dlp and ffmpeg are used from Homebrew and are not bu
     swift test --parallel
 
 The media tests run the real ffmpeg and yt-dlp against recordings made on the spot and a small local web server. They skip themselves if a tool is missing.
+
+## License
+
+MIT. See [LICENSE](LICENSE). yt-dlp and ffmpeg are separate programs with their own licenses.

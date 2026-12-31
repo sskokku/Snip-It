@@ -26,6 +26,25 @@ struct LinkInfo: Decodable, Equatable {
     var format_id: String?
     var vcodec: String?
     var acodec: String?
+    var filesize: Double?
+    var filesize_approx: Double?
+    /// Thousands of bits per second.
+    var tbr: Double?
+    /// Picture and sound, when the site keeps them apart.
+    var requested_formats: [Stream]?
+
+    struct Stream: Decodable, Equatable {
+        var filesize: Double?
+        var filesize_approx: Double?
+    }
+
+    /// The size of the whole recording. When the site gives none, it is worked out from the length, on the high side.
+    var expectedBytes: Double? {
+        if let size = filesize ?? filesize_approx { return size }
+        let sizes = (requested_formats ?? []).compactMap { $0.filesize ?? $0.filesize_approx }
+        if !sizes.isEmpty, sizes.count == requested_formats?.count { return sizes.reduce(0, +) }
+        return duration.map { $0 * (tbr ?? 8000) * 125 }
+    }
 
     // A nil codec means "unknown", which is common for direct file links.
     var surelyHasVideo: Bool { vcodec != nil && vcodec != "none" }
@@ -47,6 +66,19 @@ extension ClipEngine {
         }
         if let length = info.duration, range.end > length + check.tolerance { throw ClipError.pastTheEnd(length: length) }
 
+        if let recording = try await wholeRecording(link, ytdlp, info: info, through: range.end, progress) {
+            return try await cut(recording.file, recording.media, range, title: info.title ?? "Clip", in: work) { done in
+                progress(ClipProgress(stage: "Cutting clip", fraction: 0.85 + done * 0.13))
+            }
+        }
+        return try await fetchInParts(link, ytdlp, info: info, range, in: work, progress)
+    }
+
+    // MARK: Overlapping parts
+
+    /// The backup, for when the whole recording can't be downloaded or won't fit on the disk.
+    private func fetchInParts(_ link: URL, _ ytdlp: URL, info: LinkInfo, _ range: ClipRange, in work: URL,
+                              _ progress: @escaping Progress) async throws -> Draft {
         // Parts are filed by format, so a retry never joins two different formats.
         let format = info.format_id ?? "b"
         let partsFolder = work.appendingPathComponent("parts-" + format.map { $0.isLetter || $0.isNumber ? String($0) : "_" }.joined())
@@ -86,7 +118,7 @@ extension ClipEngine {
 
     /// Runs `work`, and runs it again if it failed because the connection went away or the Mac slept.
     /// Each repeat uses up one of `repeats`. After that, and for any other failure, the error is passed on.
-    private func repeatingWhenInterrupted<T>(_ repeats: inout Int, waiting: () -> Void, work: () async throws -> T) async throws -> T {
+    func repeatingWhenInterrupted<T>(_ repeats: inout Int, waiting: () -> Void, work: () async throws -> T) async throws -> T {
         while true {
             let start = connection.mark()
             do {
@@ -137,7 +169,7 @@ extension ClipEngine {
                     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
                     defer { try? FileManager.default.removeItem(at: scratch) }
                     try await runner.run(ytdlp, arguments(for: part, link: link, format: format), in: scratch,
-                                         stallTimeout: retry.stallTimeout) { report($0, note) }
+                                         stallTimeout: retry.stallTimeout, onTime: { report($0, note) })
                     let made = try FileManager.default.contentsOfDirectory(at: scratch, includingPropertiesForKeys: nil)
                     guard made.count == 1 else { throw ToolError.failed(tool: "yt-dlp", message: "it left \(made.count) files, not one") }
                     let media = try await measure(made[0])

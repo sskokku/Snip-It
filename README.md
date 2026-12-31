@@ -13,8 +13,10 @@ Needs macOS 14 or later. yt-dlp and ffmpeg are used from Homebrew and are not bu
 ## How it works
 
 - Files are cut in one pass with ffmpeg.
-- Links are downloaded in 15-minute parts that overlap by 30 seconds. A part that fails, stalls for 3 minutes or comes back the wrong length is tried up to 4 times. If the connection drops or the Mac sleeps, Snip It waits for the connection and starts that part again without using up a try, at most 20 times. The cut goes in the middle of each overlap, then the parts are joined.
-- ffprobe measures every part and the final clip. The picture, the sound and the file must each be within half a second of the expected length, or the clip is marked failed and nothing is saved.
+- For a link, yt-dlp downloads the whole recording once and the clip is cut from it on your Mac. Clips from the same link share the download, which is deleted when the queue no longer needs it.
+- If the whole recording can't be downloaded, won't fit on the disk, or the site gives neither its size nor its length, the link is downloaded in 15-minute parts that overlap by 30 seconds. The cut goes in the middle of each overlap, then the parts are joined.
+- A download that fails, stalls for 3 minutes or comes back too short is tried up to 4 times. If the connection drops or the Mac sleeps, Snip It waits for the connection and carries on without using up a try, at most 20 times.
+- ffprobe measures every download and the final clip. A whole recording must be no more than 2 seconds shorter than the site says, because sites round the length. In the clip and in every part, the picture, the sound and the file must each be within half a second of the expected length. If the clip isn't, it is marked failed and nothing is saved.
 - If a clip fails, "Try Again" reuses the parts that already passed.
 - Clips are re-encoded (H.264 and AAC) so they start and end where you asked. Link downloads are capped at 1080p when the site offers it.
 

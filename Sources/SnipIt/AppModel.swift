@@ -33,6 +33,7 @@ final class AppModel {
             discard: { id in
                 try? FileManager.default.removeItem(at: ClipEngine.defaultWorkRoot.appendingPathComponent(id.uuidString))
             },
+            keepRecordings: { ClipEngine.discardRecordings(keeping: $0) },
             blockSleep: {
                 let activity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiated, .idleSystemSleepDisabled], reason: "Making clips")

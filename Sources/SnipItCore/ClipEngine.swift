@@ -10,16 +10,19 @@ public struct ClipEngine: Sendable {
     let planner: PartPlanner
     let retry: RetryPolicy
     let connection: Connection
+    let freeSpace: @Sendable (URL) -> Int64?
 
     public init(tools: Toolchain, workRoot: URL = ClipEngine.defaultWorkRoot, check: LengthCheck = LengthCheck(),
                 planner: PartPlanner = PartPlanner(), retry: RetryPolicy = RetryPolicy(),
-                connection: Connection = .system) {
+                connection: Connection = .system,
+                freeSpace: @escaping @Sendable (URL) -> Int64? = ClipEngine.freeSpace) {
         self.tools = tools
         self.workRoot = workRoot
         self.check = check
         self.planner = planner
         self.retry = retry
         self.connection = connection
+        self.freeSpace = freeSpace
         self.runner = ToolRunner(environment: tools.environment)
     }
 
@@ -60,7 +63,14 @@ public struct ClipEngine: Sendable {
         progress(ClipProgress(stage: "Reading file", fraction: 0))
         let source = try await probe(file)
         if let length = source.duration, range.end > length + check.tolerance { throw ClipError.pastTheEnd(length: length) }
+        return try await cut(file, source, range, title: file.deletingPathExtension().lastPathComponent, in: work) { done in
+            progress(ClipProgress(stage: "Cutting clip", fraction: done * 0.98))
+        }
+    }
 
+    /// Cuts exactly at the times asked for. `onProgress` goes from 0 to 1.
+    func cut(_ file: URL, _ source: MediaInfo, _ range: ClipRange, title: String, in work: URL,
+             onProgress: @escaping @Sendable (Double) -> Void) async throws -> Draft {
         let draft = work.appendingPathComponent("draft.mp4")
         var arguments = ["-ss", Self.number(range.start), "-i", file.path, "-t", Self.number(range.duration),
                          "-map", "0:V:0?", "-map", "0:a:0?", "-map_chapters", "-1"]
@@ -70,11 +80,8 @@ public struct ClipEngine: Sendable {
             arguments += ["-vf", "fps=\(fps),scale=trunc(iw/2)*2:trunc(ih/2)*2"]
         }
         if source.audio != nil { arguments += ["-af", "aresample=async=1:first_pts=0"] }
-        try await encode(arguments, to: draft) { time in
-            progress(ClipProgress(stage: "Cutting clip", fraction: min(time / range.duration, 1) * 0.98))
-        }
-        return Draft(file: draft, title: file.deletingPathExtension().lastPathComponent,
-                     hasVideo: source.video != nil, hasAudio: source.audio != nil)
+        try await encode(arguments, to: draft) { onProgress(min($0 / range.duration, 1)) }
+        return Draft(file: draft, title: title, hasVideo: source.video != nil, hasAudio: source.audio != nil)
     }
 
     // MARK: Shared steps

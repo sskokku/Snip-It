@@ -34,13 +34,17 @@ public final class ClipQueue {
 
     @ObservationIgnored private let worker: Worker
     @ObservationIgnored private let discard: @Sendable (UUID) -> Void
+    @ObservationIgnored private let keepRecordings: @Sendable (Set<URL>) -> Void
     @ObservationIgnored private let blockSleep: SleepBlocker
     private var pump: Task<Void, Never>?
     @ObservationIgnored private var current: (id: UUID, task: Task<FinishedClip, Error>)?
 
-    public init(worker: @escaping Worker, discard: @escaping @Sendable (UUID) -> Void = { _ in }, blockSleep: @escaping SleepBlocker) {
+    /// `keepRecordings` hears which links unfinished clips still need, whenever that may have changed.
+    public init(worker: @escaping Worker, discard: @escaping @Sendable (UUID) -> Void = { _ in },
+                keepRecordings: @escaping @Sendable (Set<URL>) -> Void = { _ in }, blockSleep: @escaping SleepBlocker) {
         self.worker = worker
         self.discard = discard
+        self.keepRecordings = keepRecordings
         self.blockSleep = blockSleep
     }
 
@@ -51,7 +55,12 @@ public final class ClipQueue {
 
     public func cancel(_ id: UUID) {
         guard let state = items.first(where: { $0.id == id })?.state, state.isActive else { return }
-        if current?.id == id { current?.task.cancel() } else { set(id, .cancelled) }
+        if current?.id == id {
+            current?.task.cancel()
+        } else {
+            set(id, .cancelled)
+            tidyRecordings()
+        }
     }
 
     public func retry(_ id: UUID) {
@@ -73,14 +82,25 @@ public final class ClipQueue {
     /// Cancels everything and returns once the running tool has stopped.
     public func stop() async {
         for item in items { cancel(item.id) }
-        await pump?.value
+        await finish()
+    }
+
+    func finish() async { await pump?.value }
+
+    private func tidyRecordings() {
+        keepRecordings(Set(items.filter(\.state.isActive).compactMap { item in
+            if case .link(let link) = item.request.source { link } else { nil }
+        }))
     }
 
     private func startIfNeeded() {
         guard pump == nil else { return }
         let allowSleep = blockSleep()
         pump = Task {
-            while let next = items.first(where: { $0.state == .waiting }) { await run(next.request) }
+            while let next = items.first(where: { $0.state == .waiting }) {
+                await run(next.request)
+                tidyRecordings()
+            }
             allowSleep()
             pump = nil
         }

@@ -53,12 +53,15 @@ struct ToolRunner: Sendable {
     let environment: [String: String]
 
     /// Runs a tool and returns its standard output. Throws on a non-zero exit, a stall or cancellation.
-    /// `onTime` receives the position ffmpeg reports, in seconds.
+    /// `position` reads how far the tool has got from its output: ffmpeg's time in seconds, unless told otherwise.
+    /// `onTime` hears about every step forward, and the stall timeout counts from the last one.
     @discardableResult
     func run(_ tool: URL, _ arguments: [String], in directory: URL? = nil, stallTimeout: Double? = nil,
+             position: @escaping @Sendable (String) -> Double? = ToolRunner.ffmpegTime,
              onTime: (@Sendable (Double) -> Void)? = nil) async throws -> Data {
         try Task.checkCancellation()
-        let run = ToolRun(tool: tool, arguments: arguments, environment: environment, directory: directory, onTime: onTime)
+        let run = ToolRun(tool: tool, arguments: arguments, environment: environment, directory: directory,
+                          position: position, onTime: onTime)
         return try await withTaskCancellationHandler {
             let watchdog = stallTimeout.map { limit in
                 Task {
@@ -74,6 +77,35 @@ struct ToolRunner: Sendable {
             run.stop(.cancelled)
         }
     }
+
+    /// Matches both `out_time=00:00:12.34` from `-progress` and `time=00:00:12.34` from ffmpeg's status line.
+    @Sendable static func ffmpegTime(in text: String) -> Double? {
+        guard let mark = text.range(of: "time=", options: .backwards) else { return nil }
+        let value = text[mark.upperBound...].prefix { $0.isNumber || $0 == ":" || $0 == "." }
+        return value.contains(":") ? try? TimeParser.seconds(from: String(value)) : nil
+    }
+}
+
+/// Adds up the `bytes=123;` lines of a yt-dlp download. Picture and sound come one after the other, each from zero.
+final class ByteCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = 0.0
+    private var current = 0.0
+
+    @Sendable func position(in text: String) -> Double? {
+        // The semicolon proves that the number wasn't cut off halfway.
+        let counts = text.components(separatedBy: "bytes=").dropFirst().compactMap { piece in
+            piece.firstIndex(of: ";").flatMap { Double(piece[..<$0]) }
+        }
+        guard !counts.isEmpty else { return nil }
+        return lock.withLock {
+            for count in counts {
+                if count < current { finished += current }
+                current = count
+            }
+            return finished + current
+        }
+    }
 }
 
 /// One child process. All mutable state is guarded by `lock`.
@@ -82,6 +114,7 @@ private final class ToolRun: @unchecked Sendable {
 
     private let process = Process()
     private let lock = NSLock()
+    private let position: @Sendable (String) -> Double?
     private let onTime: (@Sendable (Double) -> Void)?
     private var output = Data()
     private var errorTail = ""
@@ -90,12 +123,14 @@ private final class ToolRun: @unchecked Sendable {
     private var bestTime = -1.0
     private var lastAdvance = Date()
 
-    init(tool: URL, arguments: [String], environment: [String: String], directory: URL?, onTime: (@Sendable (Double) -> Void)?) {
+    init(tool: URL, arguments: [String], environment: [String: String], directory: URL?,
+         position: @escaping @Sendable (String) -> Double?, onTime: (@Sendable (Double) -> Void)?) {
         process.executableURL = tool
         process.arguments = arguments
         process.environment = environment
         process.currentDirectoryURL = directory
         process.standardInput = FileHandle.nullDevice
+        self.position = position
         self.onTime = onTime
     }
 
@@ -188,7 +223,7 @@ private final class ToolRun: @unchecked Sendable {
 
     private func receive(_ data: Data, isError: Bool) {
         let text = String(decoding: data, as: UTF8.self)
-        let time = Self.lastTime(in: text)
+        let time = position(text)
         let advanced: Double? = lock.withLock {
             if isError { errorTail = String((errorTail + text).suffix(8000)) } else { output.append(data) }
             guard let time, time > bestTime else { return nil }
@@ -197,13 +232,6 @@ private final class ToolRun: @unchecked Sendable {
             return time
         }
         if let advanced { onTime?(advanced) }
-    }
-
-    /// Matches both `out_time=00:00:12.34` from `-progress` and `time=00:00:12.34` from ffmpeg's status line.
-    static func lastTime(in text: String) -> Double? {
-        guard let mark = text.range(of: "time=", options: .backwards) else { return nil }
-        let value = text[mark.upperBound...].prefix { $0.isNumber || $0 == ":" || $0 == "." }
-        return value.contains(":") ? try? TimeParser.seconds(from: String(value)) : nil
     }
 
     static func reason(in errors: String, status: Int32) -> String {

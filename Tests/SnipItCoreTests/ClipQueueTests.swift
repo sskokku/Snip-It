@@ -64,4 +64,20 @@ final class ClipQueueTests: XCTestCase {
         q.remove(a.id)
         XCTAssertEqual(q.items.map(\.id), [b.id])
     }
+
+    func testSaysWhichLinksAreStillWanted() async throws {
+        let (a, b) = (URL(string: "http://x/a")!, URL(string: "http://x/b")!)
+        final class Wanted: @unchecked Sendable { let lock = NSLock(); var all: [Set<URL>] = [] }
+        let wanted = Wanted()
+        let q = ClipQueue(worker: { _, _ in throw LengthError.unknown(track: "file") },
+                          keepRecordings: { links in wanted.lock.withLock { wanted.all.append(links) } }, blockSleep: { {} })
+        func clip(_ link: URL) throws -> ClipRequest {
+            ClipRequest(source: .link(link), range: try ClipRange(start: 0, end: 1), outputDirectory: URL(fileURLWithPath: "/out"))
+        }
+        let last = try clip(b)
+        q.add([try clip(a), try clip(a), try clip(b), last])
+        q.cancel(last.id)
+        try await waitUntil { !q.isRunning }
+        XCTAssertEqual(wanted.lock.withLock { wanted.all }, [[a, b], [a, b], [b], []], "after the cancel, then after each clip")
+    }
 }
